@@ -1,0 +1,13 @@
+--- a/clouds/dsp/window.h
++++ b/clouds/dsp/window.h
+@@ -64,6 +64,10 @@
+     first_sample_ = (start + buffer_size) % buffer_size;
+     phase_increment_ = phase_increment;
+     phase_ = 0;
++    // PATCHED (clouds/reference): restored. Upstream commit 0e3756f (2023, "Fixed double
++    // assignments") merged with fbb53ba removed both copies of this line, which silences
++    // the stretch (WSOLA) mode. The module's firmware (2016) has it.
++    done_ = false;
+     regenerated_ = false;
+     envelope_phase_increment_ = 2.0f / static_cast<float>(width);
+   }

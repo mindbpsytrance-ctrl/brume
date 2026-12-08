@@ -1,0 +1,14 @@
+--- a/clouds/dsp/correlator.cc
++++ b/clouds/dsp/correlator.cc
+@@ -57,7 +57,10 @@
+     uint32_t source_bits = source[i];
+     uint32_t destination_bits = 0;
+     destination_bits |= destination[i] << offset_bits;
+-    destination_bits |= destination[i + 1] >> (32 - offset_bits);
++    // PATCHED (clouds/reference): a shift by 32 is undefined in C++. The STM32 (ARM LSR
++    // by register) gives 0, x86 masks the count and gives destination[i + 1] unchanged.
++    // Reproduce the module.
++    destination_bits |= offset_bits ? destination[i + 1] >> (32 - offset_bits) : 0;
+     uint32_t count = ~(source_bits ^ destination_bits);
+     count = count - ((count >> 1) & 0x55555555);
+     count = (count & 0x33333333) + ((count >> 2) & 0x33333333);

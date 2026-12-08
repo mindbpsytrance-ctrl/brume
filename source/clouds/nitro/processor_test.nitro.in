@@ -1,0 +1,110 @@
+// Test component: the whole GranularProcessor (clouds/dsp/granular_processor.cc), for the
+// offline comparison with reference/build/clouds_render --unit processor. Input and output are
+// stereo frames at the module's 32 kHz (int16 / 32768); the bench is built at 48 kHz and fed
+// the reference's frames one for one (nothing here reads EC.samplerate).
+//
+// The processor works in blocks of 32: the component collects 32 input frames, processes
+// them, and plays the result during the next 32 frames, so its output is the reference's
+// delayed by 32 frames. As the renderer: Init, set_quality, Prepare(); then per block the
+// parameters, Process, Prepare. Freeze windows (fz*_on <= t < fz*_off) and one-block triggers
+// (t <= tr* < t + 32 frames) follow the renderer's float tests on t = frame / 32000.
+component clouds_processor_test
+{
+    audio_inport f32<2> in;
+    audio_inport f32 mode = 2.0;
+    audio_inport f32 quality = 0.0;
+    audio_inport f32 position = 0.5;
+    audio_inport f32 size = 0.5;
+    audio_inport f32 pitch = 0.0;
+    audio_inport f32 density = 0.6;
+    audio_inport f32 texture = 0.5;
+    audio_inport f32 dry_wet = 1.0;
+    audio_inport f32 spread = 0.0;
+    audio_inport f32 feedback = 0.0;
+    audio_inport f32 reverb = 0.0;
+    audio_inport f32 fz0_on = -1.0;
+    audio_inport f32 fz0_off = -1.0;
+    audio_inport f32 fz1_on = -1.0;
+    audio_inport f32 fz1_off = -1.0;
+    audio_inport f32 tr0 = -1.0;
+    audio_inport f32 tr1 = -1.0;
+    audio_inport f32 tr2 = -1.0;
+    audio_inport f32 gt0_on = -1.0;
+    audio_inport f32 gt0_off = -1.0;
+    audio_inport f32 gt1_on = -1.0;
+    audio_inport f32 gt1_off = -1.0;
+    audio_outport f32<2> out;
+
+@TABLE_DECLS@
+    f32 io_l = 0.0;
+    f32 io_r = 0.0;
+@INCLUDE lib/common.nitro.inc@
+@INCLUDE lib/units.nitro.inc@
+@INCLUDE lib/mu_law.nitro.inc@
+@INCLUDE lib/svf.nitro.inc@
+@INCLUDE lib/src.nitro.inc@
+@INCLUDE lib/audio_buffer.nitro.inc@
+@INCLUDE lib/looping_sample_player.nitro.inc@
+@INCLUDE lib/granular_sample_player.nitro.inc@
+@INCLUDE lib/wsola_sample_player.nitro.inc@
+@INCLUDE lib/phase_vocoder.nitro.inc@
+@INCLUDE lib/diffuser.nitro.inc@
+@INCLUDE lib/reverb.nitro.inc@
+@INCLUDE lib/pitch_shifter.nitro.inc@
+@INCLUDE lib/granular_processor.nitro.inc@
+
+    i32 runtime_magic = 0;
+    i32 pos = 0;
+    i32 frame = 0;
+
+    bool in_window(f32 t, f32 t0, f32 t1) { return t >= t0 && t < t1; }
+    bool in_block(f32 tt, f32 t, f32 t_end) { return tt >= t && tt < t_end; }
+
+    process
+    {
+        if (runtime_magic != 2560718)
+        {
+            runtime_magic = 2560718;
+            init_tables();
+            rng_init();
+            gp_init();
+            gp_playback_mode = cast(mode, i32);
+            gp_set_quality(cast(quality, i32));
+            gp_freeze = false;
+            gp_trigger = false;
+            gp_prepare();
+            for (i32 i = 0; (i < 32); ++i)
+            {
+                gp_res_l[i] = 0.0;
+                gp_res_r[i] = 0.0;
+            }
+            pos = 0;
+            frame = 0;
+        }
+        gp_dry_l[pos] = in[0];
+        gp_dry_r[pos] = in[1];
+        out = <gp_res_l[pos], gp_res_r[pos]>;
+        pos = pos + 1;
+        if (pos >= 32)
+        {
+            pos = 0;
+            f32 t = cast(frame, f32) / 32000.0;
+            f32 t_end = cast(frame + 32, f32) / 32000.0;
+            gp_freeze = in_window(t, fz0_on, fz0_off) || in_window(t, fz1_on, fz1_off);
+            gp_trigger = in_block(tr0, t, t_end) || in_block(tr1, t, t_end) || in_block(tr2, t, t_end);
+            gp_gate = gp_trigger || in_window(t, gt0_on, gt0_off) || in_window(t, gt1_on, gt1_off);
+            gp_position = position;
+            gp_size = size;
+            gp_pitch = pitch;
+            gp_density = density;
+            gp_texture = texture;
+            gp_dry_wet = dry_wet;
+            gp_stereo_spread = spread;
+            gp_feedback = feedback;
+            gp_reverb = reverb;
+            gp_process();
+            gp_prepare();
+            frame = frame + 32;
+        }
+    }
+}

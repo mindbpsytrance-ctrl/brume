@@ -1,0 +1,262 @@
+// The device's Nitro core (Bitwig audio FX): Clouds' GranularProcessor (granular and looping
+// delay modes) at the module's 32 kHz, behind the host <-> 32 kHz resampler. The dry signal
+// stays at the host rate (delayed by the same 3.75 ms) and is mixed after resampling, with the
+// module's crossfade curves. DSP after Mutable Instruments Clouds (Emilie Gillet, MIT).
+//
+// Parameters as the module's CvScaler maps its knobs (BLEND split in four knobs; dry/wet
+// x 1.05 - 0.025, clipped), read once per 32-frame block. Freeze, Quality, Mode and Sync are
+// value inports (indexed atoms); TAP is a counter from a trigger core (a change = a trigger);
+// the Tap gate taps on its rising edges (modulatable).
+//
+// Sync (ours, not the module's): with SYNC on, knobs pick note divisions of the host tempo
+// (the transport's beat_per_frame; its beat_time aligns them while it plays, else a free
+// clock), stepping through sync_beats over their travel; each length is halved until it fits.
+//   granular: DENSITY = the grain rate (a grain at each division, none of DENSITY's own),
+//             SIZE = the grain length, POSITION = how far back the grains read
+//   looping:  POSITION = the delay time, through the module's own tap path (synchronized:
+//             speed 1); frozen, SIZE = the loop length (each division restarts the loop,
+//             locked to the grid) and POSITION = how far back the loop ends
+// Output level: the module's SoftConvert halves the signal (SoftLimit(x / 2)); here
+// 2 * SoftLimit(x / 2), unity at low levels.
+// -D IDENTITY=1: the processor replaced by a copy (wet = dry at 32 kHz), to test the resampler.
+component brume
+{
+    audio_inport f32<2> in_lr;
+    audio_inport f32 position = 0.5;
+    audio_inport f32 size = 0.5;
+    audio_inport f32 pitch = 0.0;
+    audio_inport f32 density = 0.7;
+    audio_inport f32 texture = 0.5;
+    audio_inport f32 blend = 0.5;
+    audio_inport f32 feedback = 0.0;
+    audio_inport f32 reverb = 0.0;
+    audio_inport f32 spread = 0.0;
+    audio_inport f32 beat_per_frame = 0.0;   // transport: beats per host frame (the tempo)
+    audio_inport f64 beat_time = 0.0;        // transport: the song position in beats
+    value_inport i32 freeze = 0;
+    value_inport i32 quality = 0;
+    value_inport i32 tap_count = 1;
+    value_inport i32 tap_gate = 0;          // modulatable Off / On: a rising edge taps (the module's TRIG input)
+    value_inport i32 mode = 0;              // 0 granular, 1 looping delay, 2 stretch, 3 spectral
+    value_inport i32 sync = 0;              // 0 off, 1 on: the knobs pick divisions
+    value_inport i32 transport_playing = 0;
+    audio_outport f32<2> out_lr;
+
+@TABLE_DECLS@
+    f32 io_l = 0.0;
+    f32 io_r = 0.0;
+@INCLUDE lib/common.nitro.inc@
+@INCLUDE lib/units.nitro.inc@
+@INCLUDE lib/mu_law.nitro.inc@
+@INCLUDE lib/svf.nitro.inc@
+@INCLUDE lib/src.nitro.inc@
+@INCLUDE lib/audio_buffer.nitro.inc@
+@INCLUDE lib/looping_sample_player.nitro.inc@
+@INCLUDE lib/granular_sample_player.nitro.inc@
+@INCLUDE lib/wsola_sample_player.nitro.inc@
+@INCLUDE lib/phase_vocoder.nitro.inc@
+@INCLUDE lib/diffuser.nitro.inc@
+@INCLUDE lib/reverb.nitro.inc@
+@INCLUDE lib/pitch_shifter.nitro.inc@
+@INCLUDE lib/granular_processor.nitro.inc@
+@INCLUDE lib/rs_kernel.nitro.inc@
+@INCLUDE lib/resampler.nitro.inc@
+
+    i32 runtime_magic = 0;
+    i32 pos = 0;
+    i32 previous_tap = 1;
+    i32 previous_gate = 0;
+    bool pending_tap = false;
+    i32 current_quality = 0;
+
+    // Sync: the divisions in beats (quarter notes), over a knob's travel: 1/64, 1/32, 1/16T,
+    // 1/16, 1/8T, 1/16D, 1/8, 1/4T, 1/8D, 1/4, 1/4D, 1/2, 1/1, 2/1
+    f32[14] sync_beats;
+    f64 free_beat = 0.0;
+    i32 sync_step = 0;
+    bool sync_step_valid = false;
+    f32 previous_clock = 0.0;
+    bool pending_sync = false;
+    bool was_synced = false;
+
+    // the device's MODE (v1's two values kept: 0 granular, 1 looping delay; then 2 pitch shifter /
+    // time stretcher, 3 spectral) -> the module's PlaybackMode (0 granular, 1 stretch, 2 looping
+    // delay, 3 spectral)
+    i32 module_mode(i32 m) { return m == 1 ? 2 : (m == 2 ? 1 : (m == 3 ? 3 : 0)); }
+
+    bool sync_on(i32 s, f32 bpf) { return s != 0 && bpf > 0.0; }
+    f32 division(f32 knob)
+    {
+        i32 k = cast(constrain(knob, 0.0, 1.0) * 13.0 + 0.5, i32);
+        return sync_beats[k < 13 ? k : 13];
+    }
+    // the clock's division: the grain rate (granular) or the frozen loop's length (looping)
+    f32 clock_beats(i32 m, f32 density, f32 size) { return m == 0 ? division(density) : division(size); }
+
+    void run_block(f32 position, f32 size, f32 pitch, f32 density, f32 texture, f32 feedback,
+                   f32 reverb, f32 spread, i32 freeze, i32 quality, i32 tap_count, i32 mode,
+                   i32 sync, f32 bpf)
+    {
+        gp_position = constrain(position, 0.0, 1.0);
+        gp_size = constrain(size, 0.0, 1.0);
+        gp_pitch = constrain(pitch, -48.0, 48.0);
+        gp_density = constrain(density, 0.0, 1.0);
+        gp_texture = constrain(texture, 0.0, 1.0);
+        gp_feedback = constrain(feedback, 0.0, 1.0);
+        gp_reverb = constrain(reverb, 0.0, 1.0);
+        gp_stereo_spread = constrain(spread, 0.0, 1.0);
+        gp_freeze = freeze != 0;
+        // a new mode: Process outputs one silent block, then Prepare switches (as the module)
+        gp_playback_mode = module_mode(mode);
+        bool trigger = tap_count != previous_tap || pending_tap;
+        previous_tap = tap_count;
+        pending_tap = false;
+        bool edge = pending_sync;
+        pending_sync = false;
+        bool synced = sync_on(sync, bpf);
+        // samples (at the processor's rate) per beat
+        f32 per_beat = synced ? gp_sample_rate() / (bpf * cast(EC.samplerate, f32)) : 0.0;
+        gsp_sync_size = 0.0;
+        gsp_sync_offset = -1.0;
+        if (gp_playback_mode == 0)
+        {
+            if (synced)
+            {
+                gsp_sync_size = division(size) * per_beat;
+                gsp_sync_offset = division(position) * per_beat;
+                gp_density = 0.5;     // no grains of DENSITY's own: one per division
+            }
+            gp_trigger = trigger || (synced && edge);
+        }
+        else if (synced && gp_playback_mode == 2)
+        {
+            f32 max_delay = cast(cast(cast(ab_size, f32) - 64.0, i32), f32);
+            f32 delay = division(position) * per_beat;
+            while (delay > max_delay && delay > 1.0) delay = delay * 0.5;
+            f32 loop = division(size) * per_beat;
+            while (loop > max_delay && loop > 1.0) loop = loop * 0.5;
+            lsp_tap_delay = cast(gp_freeze ? loop : delay, i32);
+            lsp_tap_delay_counter = 0;
+            lsp_synchronized = lsp_tap_delay > 128;
+            if (gp_freeze)
+            {
+                // the loop ends `delay` samples back: POSITION as lsp_play reads it
+                // (loop_point = position * max_delay * 15 / 16 + 64)
+                gp_position = constrain((delay - 64.0) * 16.0 / (15.0 * max_delay), 0.0, 1.0);
+            }
+            if (trigger || (edge && gp_freeze))
+            {
+                // the tap's loop restart, without its delay measurement
+                lsp_loop_reset = lsp_phase;
+                lsp_phase = 0.0;
+            }
+            gp_trigger = false;
+        }
+        else
+        {
+            if (was_synced)
+            {
+                lsp_synchronized = false;
+                lsp_tap_delay = 0;
+                lsp_tap_delay_counter = 0;
+            }
+            gp_trigger = trigger;
+        }
+        was_synced = synced && gp_playback_mode == 2;
+        // the module's gate (TRIG held high; spectral mode: glitches): the Tap gate, or a tap
+        gp_gate = tap_gate != 0 || trigger;
+        i32 q = quality & 3;
+        if (q != current_quality)
+        {
+            current_quality = q;
+            gp_set_quality(q);
+        }
+        if (@IDENTITY@ == 1)
+        {
+            for (i32 i = 0; (i < 32); ++i) rs_write(gp_dry_l[i], gp_dry_r[i]);
+            return;
+        }
+        gp_render_wet();
+        for (i32 i = 0; (i < 32); ++i) rs_write(gp_wet_l[i] * 1.2, gp_wet_r[i] * 1.2);
+        gp_prepare();
+    }
+
+    process
+    {
+        if (runtime_magic != 2560720)
+        {
+            runtime_magic = 2560720;
+            init_tables();
+            rng_init();
+            rs_init_kernel();
+            rs_init(EC.samplerate);
+            sync_beats = [0.0625, 0.125, 0.16666667, 0.25, 0.33333334, 0.375, 0.5, 0.6666667,
+                          0.75, 1.0, 1.5, 2.0, 4.0, 8.0];
+            gp_init();
+            gp_playback_mode = module_mode(mode);
+            current_quality = quality & 3;
+            gp_set_quality(current_quality);
+            gp_freeze = false;
+            gp_trigger = false;
+            gp_prepare();
+            previous_tap = tap_count;
+            previous_gate = tap_gate;
+            pending_tap = false;
+            free_beat = 0.0;
+            sync_step_valid = false;
+            previous_clock = 0.0;
+            pending_sync = false;
+            was_synced = false;
+            pos = 0;
+        }
+        if (tap_gate != 0 && previous_gate == 0) pending_tap = true;
+        previous_gate = tap_gate;
+
+        // the sync clock: a division boundary crossed in this frame (a new division starts over)
+        if (sync_on(sync, beat_per_frame))
+        {
+            f32 clock = clock_beats(module_mode(mode), density, size);
+            if (clock != previous_clock)
+            {
+                previous_clock = clock;
+                sync_step_valid = false;
+            }
+            f64 beat = transport_playing != 0 ? beat_time : free_beat;
+            f64 q = beat / cast(clock, f64);
+            i32 step = cast(q, i32);
+            if (cast(step, f64) > q) step = step - 1;     // floor
+            if (sync_step_valid && step != sync_step) pending_sync = true;
+            sync_step = step;
+            sync_step_valid = true;
+        }
+        free_beat = (transport_playing != 0 ? beat_time : free_beat) + cast(beat_per_frame, f64);
+
+        if (rs_push(in_lr[0], in_lr[1]))
+        {
+            gp_dry_l[pos] = rs_y_l;
+            gp_dry_r[pos] = rs_y_r;
+            pos = pos + 1;
+            if (pos >= 32)
+            {
+                pos = 0;
+                run_block(position, size, pitch, density, texture, feedback, reverb, spread, freeze, quality,
+                          tap_count, mode, sync, beat_per_frame);
+            }
+        }
+        rs_pull();
+        f32 dry_wet = constrain(blend * 1.05 - 0.025, 0.0, 1.0);
+        f32 fade_in = gp_xfade(true, dry_wet);
+        f32 fade_out = gp_xfade(false, dry_wet);
+        if (@IDENTITY@ == 1)
+        {
+            // resampler test: left = wet only, right = the delayed dry
+            out_lr = <rs_o_l, rs_dry(false)>;
+        }
+        else
+        {
+            f32 l = rs_dry(false) * fade_out + rs_o_l * fade_in;
+            f32 r = rs_dry(true) * fade_out + rs_o_r * fade_in;
+            out_lr = <2.0 * soft_limit(l * 0.5), 2.0 * soft_limit(r * 0.5)>;
+        }
+    }
+}

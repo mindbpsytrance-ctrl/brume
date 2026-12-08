@@ -1,0 +1,87 @@
+// Test component: one Clouds DSP block alone (-D UNIT=1 diffuser, 2 reverb, 3 pitch shifter,
+// 4 mu-law), for
+// the offline comparison with reference/build/clouds_render --unit <unit>. Input and output are
+// stereo frames at the module's 32 kHz (the bench is built at 48 kHz: these blocks do not
+// depend on EC.samplerate). Per-block settings are applied every 32 frames, as the processor
+// does.
+component clouds_unit_test
+{
+    audio_inport f32<2> in;
+    audio_inport f32 amount = 0.5;
+    audio_inport f32 time = 0.649;
+    audio_inport f32 diffusion = 0.7;
+    audio_inport f32 gain = 0.2;
+    audio_inport f32 lp = 0.6;
+    audio_inport f32 pitch = 0.0;
+    audio_inport f32 size = 0.5;
+    audio_outport f32<2> out;
+
+@TABLE_DECLS@
+    f32 io_l = 0.0;
+    f32 io_r = 0.0;
+@INCLUDE lib/common.nitro.inc@
+@INCLUDE lib/units.nitro.inc@
+@INCLUDE lib/diffuser.nitro.inc@
+@INCLUDE lib/reverb.nitro.inc@
+@INCLUDE lib/pitch_shifter.nitro.inc@
+@INCLUDE lib/mu_law.nitro.inc@
+
+    i32 runtime_magic = 0;
+    i32 pos = 0;
+
+    // The unit's Init and its per-block settings.
+    void unit_init()
+    {
+        if (@UNIT@ == 1) df_init();
+        if (@UNIT@ == 2) rv_init();
+        if (@UNIT@ == 3) ps_init();
+    }
+    // Audio inports are only visible in `process`: passed as arguments.
+    void unit_block(f32 amount, f32 time, f32 diffusion, f32 gain, f32 lp, f32 pitch, f32 size)
+    {
+        if (@UNIT@ == 1) df_set_amount(amount);
+        if (@UNIT@ == 2)
+        {
+            rv_amount = amount;
+            rv_diffusion = diffusion;
+            rv_time = time;
+            rv_input_gain = gain;
+            rv_lp = lp;
+        }
+        if (@UNIT@ == 3)
+        {
+            ps_set_ratio(semitones_to_ratio(pitch));
+            ps_set_size(size);
+        }
+    }
+    void unit_tick()
+    {
+        if (@UNIT@ == 1) df_tick();
+        if (@UNIT@ == 2) rv_tick();
+        if (@UNIT@ == 3) ps_tick();
+        if (@UNIT@ == 4)
+        {
+            // as the renderer: int16 -> code -> int16, / 32768
+            io_l = cast(mulaw2lin(lin2mulaw(cast(io_l * 32768.0, i32))), f32) / 32768.0;
+            io_r = cast(mulaw2lin(lin2mulaw(cast(io_r * 32768.0, i32))), f32) / 32768.0;
+        }
+    }
+
+    process
+    {
+        if (runtime_magic != 2560717)
+        {
+            runtime_magic = 2560717;
+            init_tables();
+            unit_init();
+            pos = 0;
+        }
+        if (pos == 0) unit_block(amount, time, diffusion, gain, lp, pitch, size);
+        io_l = in[0];
+        io_r = in[1];
+        unit_tick();
+        out = <io_l, io_r>;
+        pos = pos + 1;
+        if (pos >= 32) pos = 0;
+    }
+}

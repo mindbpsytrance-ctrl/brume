@@ -1,0 +1,22 @@
+// The device's TAP button: a trigger atom's events counted into a value the main core
+// watches (as Polarity's Orbit does for its Strike button). flash: 1 for 150 ms after each
+// tap, 0 otherwise, for the panel's LED on the TAP button (a value LED atom, as Polarity's
+// Normalizer shows clipping): a trigger is no parameter, a panel expression cannot see it.
+component brume_tap_counter
+{
+    i32 count = 1;
+    i32 hold = 0;
+    value_outport i32 tap_count = 1;
+    audio_outport f32 flash;
+    event_inport void tap
+    {
+        count++;
+        send tap_count count;
+        hold = cast(0.15 * EC.samplerate, i32);
+    }
+    process
+    {
+        flash = hold > 0 ? 1.0 : 0.0;
+        if (hold > 0) hold--;
+    }
+}
